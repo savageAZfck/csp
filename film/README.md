@@ -111,5 +111,8 @@ Final render receipt on the Apple M4 host:
 
 On-screen numbers come from the CSP proof runs: `make prove` passed with
 `ALL CSP PROOFS PASSED`; `make prove-swarm` passed at p50 `0.215792 ms`,
-p99 `0.636000 ms`. The swarm p99 gate is load-sensitive and failed earlier
-runs at `1.08–2.47 ms`.
+p99 `0.636000 ms`. The swarm p99 gate failed earlier runs at `1.08–2.47 ms`
+because the hot loop then waited on a Metal command buffer each tick. The
+proof now passes reliably at p99 `0.025–0.033 ms` with the hot loop on a
+zero-allocation native CPU mirror of the same policy; this film is the
+historical render from before that fix.

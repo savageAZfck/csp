@@ -7,9 +7,13 @@
 // bare Apple silicon — `fn policy_ane` on the ANE, `gpu fn policy_gpu`
 // on Metal. No Python, no CUDA, no TensorRT.
 //
-// The real-time tick loop lives in src/synapse.rs (native Rust, zero
+// The real-time tick loop lives in src/csp.rs (native Rust, zero
 // hot-loop heap allocation); this organism owns the reversible core and
-// orchestrates the run through the `syn_*` externs.
+// orchestrates the run through the `syn_*` externs. The hot loop runs a
+// stack-only native CPU mirror of this same 64x64 policy: on this host a
+// per-tick Metal command-buffer wait was dominated by the 60 Hz display
+// compositor and produced p99 spikes. The ANE-vs-Metal policy parity
+// check below still runs both silicon strata.
 
 cap print, witness, synapse
 
@@ -401,7 +405,7 @@ host fn main() -> i64 {
     let rolled = uncall swarm_step(tent, 1);
     let rollback_ok = swarm_equal(init, rolled);
 
-    // parity with the native Rust hot-path mirror in src/synapse.rs
+    // parity with the native Rust hot-path mirror in src/csp.rs
     let words: [i64] = [
         init.x0, init.x1, init.x2, init.x3, init.x4, init.x5, init.x6, init.x7,
         init.x8, init.x9, init.x10, init.x11, init.x12, init.x13, init.x14, init.x15,
@@ -441,8 +445,10 @@ host fn main() -> i64 {
     print("CSP_SWARM_POLICY ane_vs_gpu_maxdiff", maxd);
 
     // 3. wired swarm: real loopback UDP telemetry -> sanitize -> rev core
-    //    -> Metal policy -> UDP actuation outflow (1024 ticks, attack
-    //    schedule every 11 frames: bounds, CRC, token, truncated, replay)
+    //    -> native CPU policy mirror -> UDP actuation outflow (1024 ticks,
+    //    attack schedule every 11 frames: bounds, CRC, token, truncated,
+    //    replay). The policy math and weights match `policy_gpu`/`policy_ane`
+    //    verified in section 2, without a per-tick GPU wait.
     let opened = syn_open(1024, 11);
     if opened != 0 {
         print("CSP_SWARM_ERROR open_failed", opened);

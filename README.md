@@ -16,7 +16,9 @@ It combines two layers in one binary, `bin/csp`:
   `examples/synapse_swarm.cy` and its zero-allocation Rust hot loop, with
   CRC/token/replay/bounds sanitization, a reversible potential-field step
   (`revcheck` max|Δ| = 0), instant `uncall` rollback, and ANE/Metal policy
-  parity over real loopback UDP.
+  parity over real loopback UDP. The hot loop evaluates the same 64x64
+  policy through a stack-only native CPU mirror, so the per-tick path has
+  no Metal command-buffer wait.
 
 The project is an out-of-tree plugin and `.cy` application built on
 `coyote-apple` through `COYOTE_PLUGIN_SRC` and its sibling `../coyote`.
@@ -27,10 +29,14 @@ fail-closed verification entry points. `make prove-all` runs both.
 `make prove` writes `witness/csp_certificate.json`.
 
 On this host in the merged repository, `make prove` passed and printed
-`ALL CSP PROOFS PASSED`. `make prove-swarm` passed with p50 0.215792 ms and
-p99 0.636000 ms; earlier runs hit p99 outliers above the 1.0 ms gate
-(1.08–2.47 ms), so that timing gate is sensitive to host load. The gate is
-kept unchanged from `synapse-protocol`.
+`ALL CSP PROOFS PASSED`. `make prove-swarm` passed three consecutive runs
+at p50 0.010708–0.013959 ms and p99 0.024583–0.034333 ms. Earlier runs
+hit p99 spikes above the 1.0 ms gate (1.08–2.47 ms) because every tick
+waited on a synchronous Metal command buffer; GPU completion jitter lined
+up with the 60 Hz display refresh. The timing gate is unchanged from
+`synapse-protocol`; the hot loop now runs a zero-allocation native CPU
+mirror of the policy, and the `.cy` ANE-vs-Metal parity check still passes
+with `ane_vs_gpu_maxdiff 0.0`.
 
 ## Deploy a node
 
@@ -340,9 +346,13 @@ bound to the files as committed.
 - Reversible core: `rev_roundtrip 1`, `quarantine_ok 1`, `rollback_ok 1`,
   `mirror_parity 1`; ANE vs Metal policy `maxdiff 0.0`.
 - Oracle parity passes: `ane_return 0`, `cpu_return 0`, `witness 3`.
-- Passed proof run: p50 `0.215792 ms`, p99 `0.636000 ms`, max `1.260709 ms`.
-  The p99 gate is load-sensitive: earlier runs of the same harness failed
-  at p99 `1.08–2.47 ms`, while this run passed.
+- Passed proof runs: p50 `0.010708–0.013959 ms`, p99
+  `0.024583–0.034333 ms`, max `0.053209–0.094583 ms`. Earlier runs hit p99
+  `1.08–2.47 ms` when the hot loop waited synchronously on a Metal command
+  buffer each tick; the GPU completion tail matched the 60 Hz display
+  refresh. The hot loop now runs a zero-allocation native CPU mirror of the
+  same policy, while the `.cy` ANE-vs-Metal parity check still reports
+  `ane_vs_gpu_maxdiff 0.0`. The latency gate is unchanged.
 
 ## Fail-closed negative tests
 

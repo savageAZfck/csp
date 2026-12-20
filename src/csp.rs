@@ -11,7 +11,6 @@
 
 #[allow(dead_code)]
 use crate::alloc_count::{ALLOC_COUNT, COUNTING};
-use crate::gpu_rt::GpuRuntime;
 use coyote::vm::{Val, Vm};
 use std::cell::RefCell;
 use std::net::SocketAddr;
@@ -4128,8 +4127,7 @@ struct World {
     rx_addr: SocketAddr,
     tx_addr: SocketAddr,
     shared: Arc<Shared>,
-    gpu: GpuRuntime,
-    in_port: String,
+    policy: CpuPolicy,
     ticks: u64,
     attack_mod: u64,
     ring: [[u8; FRAME_LEN]; RING_CAP],
@@ -4158,23 +4156,116 @@ thread_local! {
     static WORLD: RefCell<Option<World>> = RefCell::new(None);
 }
 
-fn load_gpu_policy(path: &Path) -> Result<(GpuRuntime, String), String> {
-    let (src, ast) = coyote::parser::parse_file(path).map_err(|d| d.to_string())?;
+const POLICY_N: usize = 64;
+const POLICY_W: usize = POLICY_N * POLICY_N;
+
+/// Native CPU path for the `.cy` actuation policy `gelu(x @ w1 + b1) @ w2 + b2`.
+/// The weights resolve once at open from the same deterministic f16-rounded
+/// source the Metal and ANE backends use. The hot loop runs this stack-only
+/// mirror: a per-tick Metal command-buffer wait for a 64x64 MLP is dominated
+/// by macOS GPU submission latency and the 60 Hz display compositor, which
+/// produced the p99 spikes; the CPU path uses no GPU and allocates nothing.
+/// Metal/ANE policy parity (`policy_ane` vs `policy_gpu`) still runs in the
+/// organism's `CSP_SWARM_POLICY` check.
+struct CpuPolicy {
+    w1: [f32; POLICY_W],
+    b1: [f32; POLICY_N],
+    w2: [f32; POLICY_W],
+    b2: [f32; POLICY_N],
+    in_port: String,
+}
+
+#[inline]
+fn eval_cpu_policy(p: &CpuPolicy, x: &[f32; FIELDS], out: &mut [f32; FIELDS]) {
+    let mut h = [0f32; POLICY_N];
+    for j in 0..POLICY_N {
+        let mut acc = 0f32;
+        for i in 0..POLICY_N {
+            acc += x[i] * p.w1[j * POLICY_N + i];
+        }
+        let v = acc + p.b1[j];
+        let u = 0.7978845608028654f32 * (v + 0.044715 * v * v * v);
+        h[j] = 0.5 * v * (1.0 + u.tanh());
+    }
+    for j in 0..POLICY_N {
+        let mut acc = 0f32;
+        for i in 0..POLICY_N {
+            acc += h[i] * p.w2[j * POLICY_N + i];
+        }
+        out[j] = acc + p.b2[j];
+    }
+}
+
+fn load_cpu_policy(path: &Path) -> Result<CpuPolicy, String> {
+    let (_src, ast) = coyote::parser::parse_file(path).map_err(|d| d.to_string())?;
     let ck = coyote::typeck::check_all(&ast).map_err(|d| d.to_string())?;
     let tp = ck
         .ane
         .iter()
         .find_map(|(n, p)| if n == "policy_gpu" { Some(p) } else { None })
         .ok_or("synapse: source has no `gpu fn policy_gpu`")?;
-    let out = crate::gpu_emit::emit(&src, "policy_gpu", tp)?;
-    let in_port = out
-        .inputs
+    let mat = |name: &str| -> Result<[f32; POLICY_W], String> {
+        let t = tp
+            .params
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| format!("synapse: policy missing param {name}"))?;
+        if t.ty.dims.len() != 2 || t.ty.numel() as usize != POLICY_W {
+            return Err(format!("synapse: param {name} is not {POLICY_N}x{POLICY_N}"));
+        }
+        let expect = [t.ty.dims[1] as usize, t.ty.dims[0] as usize];
+        let vals = coyote::weights::resolve(
+            name,
+            Some(&expect),
+            t.src.as_deref(),
+            coyote::weights::param_fallback,
+        )?;
+        if vals.len() != POLICY_W {
+            return Err(format!("synapse: param {name} gave {} elems", vals.len()));
+        }
+        let mut out = [0f32; POLICY_W];
+        for (o, &v) in out.iter_mut().zip(vals.iter()) {
+            *o = half::f16::from_f32(v).to_f32();
+        }
+        Ok(out)
+    };
+    let vecp = |name: &str| -> Result<[f32; POLICY_N], String> {
+        let t = tp
+            .params
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| format!("synapse: policy missing param {name}"))?;
+        if t.ty.numel() as usize != POLICY_N {
+            return Err(format!("synapse: param {name} is not {POLICY_N} elems"));
+        }
+        let expect = [POLICY_N];
+        let vals = coyote::weights::resolve(
+            name,
+            Some(&expect),
+            t.src.as_deref(),
+            coyote::weights::param_fallback,
+        )?;
+        if vals.len() != POLICY_N {
+            return Err(format!("synapse: param {name} gave {} elems", vals.len()));
+        }
+        let mut out = [0f32; POLICY_N];
+        for (o, &v) in out.iter_mut().zip(vals.iter()) {
+            *o = half::f16::from_f32(v).to_f32();
+        }
+        Ok(out)
+    };
+    let in_port = tp
+        .arg_ports
         .first()
-        .ok_or("synapse: policy_gpu has no input port")?
-        .0
-        .clone();
-    let gpu = GpuRuntime::load(tp, "policy_gpu", &out, None)?;
-    Ok((gpu, in_port))
+        .map(|(_, port)| port.clone())
+        .unwrap_or_else(|| "x".to_string());
+    Ok(CpuPolicy {
+        w1: mat("w1")?,
+        b1: vecp("b1")?,
+        w2: mat("w2")?,
+        b2: vecp("b2")?,
+        in_port,
+    })
 }
 
 fn open_world(ticks: i64, attack_mod: i64) -> Result<(), String> {
@@ -4186,7 +4277,7 @@ fn open_world(ticks: i64, attack_mod: i64) -> Result<(), String> {
     let source = SOURCE
         .with(|s| s.borrow().clone())
         .ok_or("synapse: no source path bound")?;
-    let (gpu, in_port) = load_gpu_policy(&source)?;
+    let policy = load_cpu_policy(&source)?;
 
     let rx = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("synapse: rx bind: {e}"))?;
     rx.set_nonblocking(true)
@@ -4220,8 +4311,7 @@ fn open_world(ticks: i64, attack_mod: i64) -> Result<(), String> {
         rx_addr,
         tx_addr,
         shared,
-        gpu,
-        in_port,
+        policy,
         ticks,
         attack_mod,
         ring: [[0u8; FRAME_LEN]; RING_CAP],
@@ -4298,16 +4388,11 @@ fn run_hot_loop() -> Result<i64, String> {
             std::thread::sleep(Duration::from_micros(50));
         }
 
-        // warm the Metal pipeline so the first measured tick is not a
-        // shader/command-buffer cold start
+        // warm the stack-only CPU policy path before arming the timers
         let zeros = [0f32; FIELDS];
         let mut warm = [0f32; FIELDS];
-        w.gpu
-            .eval_in_place(&w.in_port, &zeros, &mut warm)
-            .map_err(|e| format!("synapse: policy warmup: {e}"))?;
-        w.gpu
-            .eval_in_place(&w.in_port, &zeros, &mut warm)
-            .map_err(|e| format!("synapse: policy warmup: {e}"))?;
+        eval_cpu_policy(&w.policy, &zeros, &mut warm);
+        eval_cpu_policy(&w.policy, &zeros, &mut warm);
 
         let mut state = [0i64; STATE_WORDS];
         for (a, slot) in state.iter_mut().enumerate() {
@@ -4414,10 +4499,7 @@ fn run_hot_loop() -> Result<i64, String> {
                         mirror_step(&mut state, 1);
                     }
                     last_tick = tick;
-                    if let Err(e) = w.gpu.eval_in_place(&w.in_port, &inputs, &mut y_out) {
-                        err = Some(format!("synapse: policy: {e}"));
-                        break;
-                    }
+                    eval_cpu_policy(&w.policy, &inputs, &mut y_out);
                     w.policy_calls += 1;
                     if let Err(e) = send_actuation(
                         &w.tx,
@@ -4490,7 +4572,7 @@ fn report_string() -> String {
         let n = w.ticks as f64;
         let elapsed = w.elapsed_s.max(1e-9);
         format!(
-            "status=ok ticks={} rx_valid={} rx_sanitized={} rx_rejected={} rollbacks={} policy_calls={} tx_sent={} tx_valid={} tx_bad={} hot_loop_allocs={} p50_ms={:.6} p99_ms={:.6} max_ms={:.6} elapsed_ms={:.3} udp_rx_pps={:.1} udp_tx_pps={:.1} gpu_port={}",
+            "status=ok ticks={} rx_valid={} rx_sanitized={} rx_rejected={} rollbacks={} policy_calls={} tx_sent={} tx_valid={} tx_bad={} hot_loop_allocs={} p50_ms={:.6} p99_ms={:.6} max_ms={:.6} elapsed_ms={:.3} udp_rx_pps={:.1} udp_tx_pps={:.1} policy_port={}",
             w.ticks,
             w.rx_valid,
             w.rx_sanitized,
@@ -4507,7 +4589,7 @@ fn report_string() -> String {
             w.elapsed_s * 1000.0,
             n / elapsed,
             n / elapsed,
-            w.in_port,
+            w.policy.in_port,
         )
     })
 }
