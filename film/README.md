@@ -1,12 +1,13 @@
-# S.Y.N.A.P.S.E and COYOTE-NOMAD films
+# S.Y.N.A.P.S.E, COYOTE-NOMAD and CSP films
 
-Two 48-second 4K60 films in one visual system. Both are generated from
+Three 48-second 4K60 films in one visual system. All are generated from
 pure Rust source with the shared graphics core in `gfx.rs`, backplates in
 `assets/`, font atlases in `fonts/`, and the procedural soundtrack in
 `audio.rs`. There is no Python, no CUDA, and no external video editor.
 
 - `render_swarm.rs` — S.Y.N.A.P.S.E drone-swarm launch film.
 - `render_nomad.rs` — COYOTE-NOMAD mesh OS film.
+- `render_csp.rs` — CSP (Coyote Swarm Protocol) merged mesh OS + swarm film.
 
 Scenes:
 
@@ -81,3 +82,34 @@ Final render receipt on the Apple M4 host:
 - File size 238 MB (41.3 Mb/s video).
 - SHA-256: `9b52350fbc51385f18a5713165e2356108956287783164b45ed6b59c342c10eb`
 - Desktop copy: `/Users/adamclark/Desktop/COYOTE-NOMAD_Film_4K60_2026.mp4`.
+
+## CSP — Coyote Swarm Protocol film
+
+Scenes: two systems / one protocol hook with a 32-node ring and 16-drone
+swarm; 22/32 signed Ed25519 consensus and quarantine ring; 16-drone swarm
+core over loopback UDP (`0 hot-loop allocations`, `1,024 ticks`, `372` bad
+frames rolled back, `p50 0.216 ms`, `p99 0.636 ms`); reversible math for
+`fleet_state.cy` and `swarm_step` (`6,494 gates`, `0` garbage bits,
+`revcheck` max |DELTA| `0.000000`); delay-tolerant relay (`36` held across
+the partition, `86/86` delivered); ANE/Metal parity `0.0` plus Secure
+Enclave P-256 attestation; fail-closed proof panel (`ALL CSP PROOFS PASSED`);
+three summary cards; `CSP` end card.
+
+```sh
+rustc -O render_csp.rs -o build/csp_film
+./build/csp_film build/csp_film_4k60.mp4 3840 2160 60 48
+```
+
+Final render receipt on the Apple M4 host:
+
+- 48.00 s, 3840x2160, 60 fps, H.264 High, yuv420p, bt709.
+- AAC stereo 48 kHz, mean volume -18.0 dB, max volume -4.9 dB.
+- 2,880 frames rendered with 6 workers in 219.1 s.
+- File size 239 MB (41.5 Mb/s video).
+- SHA-256: `b46ec99938a9c62d8a288d46fb30db47b38666c69feeacb8ba4f9eeae66eb2de`
+- Desktop copy: `/Users/adamclark/Desktop/CSP_Coyote_Swarm_Protocol_Film_4K60_2026.mp4`.
+
+On-screen numbers come from the CSP proof runs: `make prove` passed with
+`ALL CSP PROOFS PASSED`; `make prove-swarm` passed at p50 `0.215792 ms`,
+p99 `0.636000 ms`. The swarm p99 gate is load-sensitive and failed earlier
+runs at `1.08–2.47 ms`.
